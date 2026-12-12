@@ -1,0 +1,67 @@
+From 41b3c992a4ff0164ba0b781569e06bb564766289 Mon Sep 17 00:00:00 2001
+From: Dezhen Lu <dev@dezhen.lu>
+Date: Sat, 12 Dec 2026 12:47:31 +0100
+Subject: [PATCH] nvproxy: Register NVIDIA GPU driver version 620.73.04.
+
+The diff between the 620.70.10 and 620.73.04 tags of
+NVIDIA/open-gpu-kernel-modules changes nothing under
+src/common/sdk/nvidia/inc and no UVM ioctl header. So 620.73.04 reuses the
+620.70.06 ABI, like 620.70.10 does.
+
+NVIDIA publishes the x86_64 installer for this version under
+XFree86/Linux-x86_64/ and not under tesla/. Teach tools/gpu/drivers about
+that path so that ValidateChecksum can find the installer. The aarch64
+installer is at the usual XFree86/aarch64/ path.
+
+COMPATIBILITY:NEW-APP-CONFIG: runsc --nvproxy refuses to start GPU sandboxes
+on hosts with driver 620.73.04 ("unsupported Nvidia driver version").
+
+Fixes #18274
+---
+ pkg/sentry/devices/nvproxy/version.go |  1 +
+ tools/gpu/drivers/download.go         | 14 ++++++++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/pkg/sentry/devices/nvproxy/version.go b/pkg/sentry/devices/nvproxy/version.go
+index dcee13f..adca7f7 100644
+--- a/pkg/sentry/devices/nvproxy/version.go
++++ b/pkg/sentry/devices/nvproxy/version.go
+@@ -1634,6 +1634,7 @@ func Init() {
+ 			return abi
+ 		})
+ 		_ = addDriverABI(620, 70, 10, "bbb776fd040c92504af9dfd286f1f7c4dca50740ce1b60042985b7251a099154", "69f650a209aa0358b63691875b58e2f98d00843c6ee1be57b64020758b08488c", v620_70_06)
++		_ = addDriverABI(620, 73, 04, "b5f2e2d5da8435b32539304015b89bf7eb22fe0aec8cd6905b7a6e8a9f9b8f1b", "e39419152dc7b3d84de2d291adf9ab8a9003569650aa4b01ee900465a4be5e40", v620_70_06)
+ 	})
+ }
+ 
+diff --git a/tools/gpu/drivers/download.go b/tools/gpu/drivers/download.go
+index 0c31a6c..b14d418 100644
+--- a/tools/gpu/drivers/download.go
++++ b/tools/gpu/drivers/download.go
+@@ -58,9 +58,23 @@ func teslaARM64Installer(version nvconf.DriverVersion) bool {
+ 	}
+ }
+ 
++// xfree86AMD64Installer returns true if NVIDIA publishes the AMD64 installer
++// for the given driver version under XFree86/Linux-x86_64/ instead of tesla/.
++func xfree86AMD64Installer(version nvconf.DriverVersion) bool {
++	switch version {
++	case nvconf.NewDriverVersion(620, 73, 4):
++		return true
++	default:
++		return false
++	}
++}
++
+ func driverURL(version nvconf.DriverVersion, arch string) (string, error) {
+ 	switch arch {
+ 	case archAMD64:
++		if xfree86AMD64Installer(version) {
++			return fmt.Sprintf("https://us.download.nvidia.com/XFree86/Linux-x86_64/%s/NVIDIA-Linux-x86_64-%s.run", version, version), nil
++		}
+ 		return fmt.Sprintf("https://us.download.nvidia.com/tesla/%s/NVIDIA-Linux-x86_64-%s.run", version, version), nil
+ 	case archARM64:
+ 		if teslaARM64Installer(version) {
+-- 
+2.50.1 (Apple Git-155)
+

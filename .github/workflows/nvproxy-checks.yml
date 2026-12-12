@@ -1,0 +1,49 @@
+name: nvproxy driver checks
+"on":
+  push:
+    branches:
+      - ci-test/nvproxy-620.73.04
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository == '00z5a/gvisor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, patched]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the tree under test
+        run: |
+          cp ci/nvproxy-620.73.04.patch "$RUNNER_TEMP/fix.patch"
+          git checkout -q --detach aaf92ecf23371f66462ad6518c5463fb1bd3fd17
+          if [ "${{ matrix.variant }}" = patched ]; then
+            GIT_COMMITTER_NAME=ci GIT_COMMITTER_EMAIL=ci@localhost git am -q --3way "$RUNNER_TEMP/fix.patch"
+            echo "patch-id $(git show HEAD | git patch-id --stable)"
+          fi
+          echo "commit $(git rev-parse HEAD)"
+          echo "tree $(git rev-parse 'HEAD^{tree}')"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker image prune -af >/dev/null
+          df -h /
+      - name: Driver parity test
+        run: make test BAZEL_TEST_OUTPUT=all OPTIONS="--test_arg=-test.v --test_timeout=3600" TARGETS=//pkg/sentry/devices/nvproxy:nvproxy_driver_parity_test
+      - name: Driver differ
+        if: ${{ !cancelled() }}
+        run: make run TARGETS=//tools/nvidia_driver_differ:run_differ ARGS="--base 620.70.10 --next 620.73.04"
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: make test TARGETS="//pkg/sentry/devices/nvproxy:nvproxy_test //tools/gpu/drivers:drivers_test"
+      - name: Disk left
+        if: ${{ !cancelled() }}
+        run: df -h /
