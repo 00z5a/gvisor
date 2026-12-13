@@ -1,39 +1,25 @@
-name: arm64-verify
+name: amd64-verify
 on:
   push:
     branches: [ci-test/arm64-ptrace-probe]
 jobs:
-  gdb:
-    runs-on: ubuntu-24.04-arm
+  syscall-tests-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with: {path: probe}
       - uses: actions/checkout@v4
         with: {repository: gvisor/gvisor, ref: 9513d116c605c109eca6c359f3106895fad76a61, path: src}
-      - name: setup
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq gdb >/dev/null
-          mkdir -p /tmp/p && gcc -g -O0 -o /tmp/p/loop probe/loop.c && gcc -g -O0 -pthread -o /tmp/p/threads probe/threads.c && cp probe/tls.sh /tmp/p/
-      - name: gdb unfixed and fixed
+      - name: allow user namespaces on this throwaway runner
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: unfixed code with new tests (expected to fail)
         working-directory: src
         run: |
-          u=https://storage.googleapis.com/gvisor/releases/release/latest/aarch64
-          mkdir /tmp/rel && (cd /tmp/rel && curl -fsSLO $u/gvisor.tar.bz2 -O $u/gvisor.tar.bz2.sha512 && sha512sum -c gvisor.tar.bz2.sha512 && mkdir x && tar xjf gvisor.tar.bz2 -C x)
-          build() {
-            mkdir -p /tmp/$1 /tmp/bin-$1
-            cp -r /tmp/rel/x/gvisor-bin /tmp/$1/gvisor-bin
-            make copy TARGETS=//runsc:runsc DESTINATION=/tmp/bin-$1/ >/dev/null 2>&1
-            make copy TARGETS=//runsc/cmd/sentry:gvisor_sentry DESTINATION=/tmp/bin-$1/ >/dev/null 2>&1
-            cp /tmp/bin-$1/runsc /tmp/$1/runsc
-            cp --remove-destination /tmp/bin-$1/gvisor_sentry /tmp/$1/gvisor-bin/gvisor_sentry
-            ls -l /tmp/$1/runsc /tmp/$1/gvisor-bin/gvisor_sentry
-          }
-          build before
-          git apply ../probe/fix.patch
-          build after
-          for v in before after; do
-            echo "=== $v"
-            sudo /tmp/$v/runsc --network=none do sh /tmp/p/tls.sh || echo "exit $?"
-          done
-          echo "=== native"
-          sh /tmp/p/tls.sh
+          git apply ../probe/test.patch
+          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap_directfs" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no" || echo "RED_EXIT=$?"
+      - name: fixed code
+        working-directory: src
+        run: |
+          git checkout -q . && git apply ../probe/fix.patch
+          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap_directfs" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no"
