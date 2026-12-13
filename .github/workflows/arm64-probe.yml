@@ -9,31 +9,31 @@ jobs:
       - uses: actions/checkout@v4
         with: {path: probe}
       - uses: actions/checkout@v4
-        with: {repository: gvisor/gvisor, ref: go, path: go}
-      - uses: actions/setup-go@v5
-        with: {go-version-file: go/go.mod, cache: false}
+        with: {repository: gvisor/gvisor, ref: 9513d116c605c109eca6c359f3106895fad76a61, path: src}
       - name: setup
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq gdb >/dev/null
           mkdir -p /tmp/p && gcc -g -O0 -o /tmp/p/loop probe/loop.c && gcc -g -O0 -pthread -o /tmp/p/threads probe/threads.c && cp probe/tls.sh /tmp/p/
-          cd go && git log -1 --format='go branch: %s'
       - name: gdb unfixed and fixed
+        working-directory: src
         run: |
-          cd go
           u=https://storage.googleapis.com/gvisor/releases/release/latest/aarch64
           mkdir /tmp/rel && (cd /tmp/rel && curl -fsSLO $u/gvisor.tar.bz2 -O $u/gvisor.tar.bz2.sha512 && sha512sum -c gvisor.tar.bz2.sha512 && mkdir x && tar xjf gvisor.tar.bz2 -C x)
           build() {
-            mkdir -p /tmp/$1
+            mkdir -p /tmp/$1 /tmp/bin-$1
             cp -r /tmp/rel/x/gvisor-bin /tmp/$1/gvisor-bin
-            CGO_ENABLED=0 go build -o /tmp/$1/runsc ./runsc
-            CGO_ENABLED=0 go build -o /tmp/$1/gvisor-bin/gvisor_sentry ./runsc/cmd/sentry
+            make copy TARGETS=//runsc:runsc DESTINATION=/tmp/bin-$1/ >/dev/null 2>&1
+            make copy TARGETS=//runsc/cmd/sentry:gvisor_sentry DESTINATION=/tmp/bin-$1/ >/dev/null 2>&1
+            cp /tmp/bin-$1/runsc /tmp/$1/runsc
+            cp --remove-destination /tmp/bin-$1/gvisor_sentry /tmp/$1/gvisor-bin/gvisor_sentry
+            ls -l /tmp/$1/runsc /tmp/$1/gvisor-bin/gvisor_sentry
           }
           build before
-          git apply --exclude='test/*' ../probe/fix.patch
+          git apply ../probe/fix.patch
           build after
           for v in before after; do
             echo "=== $v"
-            sudo /tmp/$v/runsc --network=none --debug --debug-log=/tmp/log-$v/ do sh /tmp/p/tls.sh || { echo "exit $?"; sudo grep -h -E "panic|fatal|Fatal|^W|^E" /tmp/log-$v/*boot* | tail -20; }
+            sudo /tmp/$v/runsc --network=none do sh /tmp/p/tls.sh || echo "exit $?"
           done
           echo "=== native"
           sh /tmp/p/tls.sh
