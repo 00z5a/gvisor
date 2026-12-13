@@ -1,38 +1,54 @@
-name: arm64-probe
+name: arm64-verify
 on:
   push:
-    branches: ['ci-test/arm64-*']
-permissions:
-  contents: read
+    branches: [ci-test/arm64-ptrace-probe]
 jobs:
-  probe:
+  syscall-tests:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
+        with: {path: probe}
+      - uses: actions/checkout@v4
+        with: {repository: gvisor/gvisor, ref: 9513d116c605c109eca6c359f3106895fad76a61, path: src}
+      - name: unfixed code with new tests (expected to fail)
+        working-directory: src
+        run: |
+          git apply ../probe/test.patch
+          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no" || echo "RED_EXIT=$?"
+      - name: fixed code
+        working-directory: src
+        run: |
+          git checkout -q . && git apply ../probe/fix.patch
+          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no"
+  gdb:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: probe}
+      - uses: actions/checkout@v4
+        with: {repository: gvisor/gvisor, ref: go, path: go}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go/go.mod, cache: false}
       - name: setup
         run: |
-          set -ex
-          sudo apt-get update -qq && sudo apt-get install -qq -y gdb >/dev/null
-          URL=https://storage.googleapis.com/gvisor/releases/release/latest/aarch64
-          mkdir /tmp/rs && cd /tmp/rs
-          curl -sSfO $URL/gvisor.tar.bz2 -O $URL/gvisor.tar.bz2.sha512
-          sha512sum -c gvisor.tar.bz2.sha512
-          sudo tar xjf gvisor.tar.bz2 -C /usr/local/bin
-          find /usr/local/bin -newer gvisor.tar.bz2.sha512 | head
-          runsc --version
-          mkdir /tmp/p && cd "$GITHUB_WORKSPACE"
-          gcc -O1 -Wall -o /tmp/p/regs regs.c
-          gcc -g -O0 -pthread -o /tmp/p/threads threads.c
-          gcc -O1 -o /tmp/p/step step.c
-          gcc -g -O0 -o /tmp/p/loop loop.c
-          cp gdb.sh /tmp/p/
-          uname -r; gdb --version | head -1
-      - name: step native
-        run: /tmp/p/step
-      - name: step runsc
-        run: sudo runsc --network=none do /tmp/p/step
-      - name: gdb native
-        run: sudo sh /tmp/p/gdb.sh
-      - name: gdb runsc
-        run: sudo runsc --network=none do sh /tmp/p/gdb.sh
+          sudo apt-get update -qq && sudo apt-get install -y -qq gdb >/dev/null
+          mkdir -p /tmp/p && gcc -g -O0 -o /tmp/p/loop probe/loop.c && gcc -g -O0 -pthread -o /tmp/p/threads probe/threads.c && cp probe/tls.sh /tmp/p/
+          cd go && git log -1 --format='go branch: %s'
+      - name: gdb unfixed and fixed
+        run: |
+          cd go
+          build() {
+            mkdir -p /tmp/$1/gvisor-bin
+            CGO_ENABLED=0 go build -o /tmp/$1/runsc ./runsc
+            CGO_ENABLED=0 go build -o /tmp/$1/gvisor-bin/gvisor_sentry ./runsc/cmd/sentry
+          }
+          build before
+          git apply --exclude='test/*' ../probe/fix.patch
+          build after
+          for v in before after; do
+            echo "=== $v"
+            sudo /tmp/$v/runsc --network=none do sh /tmp/p/tls.sh || echo "exit $?"
+          done
+          echo "=== native"
+          sh /tmp/p/tls.sh

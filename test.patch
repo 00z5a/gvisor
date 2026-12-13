@@ -1,0 +1,84 @@
+diff --git a/test/syscalls/linux/ptrace.cc b/test/syscalls/linux/ptrace.cc
+index f0ce851..ceb9f46 100644
+--- a/test/syscalls/linux/ptrace.cc
++++ b/test/syscalls/linux/ptrace.cc
+@@ -1545,6 +1545,11 @@ TEST(PtraceTest, GetRegSet) {
+   EXPECT_EQ(regs.regs[1], SIGSTOP);
+ #endif
+ 
++  // Writing the registers back reports the number of bytes used in iov_len.
++  EXPECT_THAT(ptrace(PTRACE_SETREGSET, child_pid, NT_PRSTATUS, &iov),
++              SyscallSucceeds());
++  EXPECT_EQ(iov.iov_len, sizeof(regs));
++
+   // Suppress SIGSTOP and resume the child.
+   ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+   ASSERT_THAT(waitpid(child_pid, &status, 0),
+@@ -1639,6 +1644,67 @@ TEST(PtraceTest, SetRegSetKeepsTLS) {
+   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+       << " status " << status;
+ }
++
++// NT_ARM_TLS is how debuggers find a thread's thread-local storage.
++TEST(PtraceTest, GetSetRegSetTLS) {
++  // The child is a fork of this thread, so it starts with the same value.
++  uint64_t tls;
++  __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tls));
++  constexpr uint64_t kNewTLS = 0x123456780;
++
++  pid_t const child_pid = fork();
++  if (child_pid == 0) {
++    TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
++    MaybeSave();
++    kill(getpid(), SIGSTOP);
++    // The tracer replaced TPIDR_EL0, which libc uses for TLS, so only make
++    // raw system calls from here on.
++    uint64_t tls_after;
++    __asm__ __volatile__("mrs %0, tpidr_el0" : "=r"(tls_after));
++    syscall(SYS_exit_group, tls_after == kNewTLS ? 0 : 1);
++  }
++  ASSERT_THAT(child_pid, SyscallSucceeds());
++
++  int status;
++  ASSERT_THAT(waitpid(child_pid, &status, 0),
++              SyscallSucceedsWithValue(child_pid));
++  EXPECT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
++      << " status " << status;
++
++  // Linux returns one register, or two with SME support.
++  uint64_t regs[2] = {};
++  struct iovec iov;
++  iov.iov_base = regs;
++  iov.iov_len = sizeof(regs);
++  ASSERT_THAT(ptrace(PTRACE_GETREGSET, child_pid, NT_ARM_TLS, &iov),
++              SyscallSucceeds());
++  EXPECT_GE(iov.iov_len, sizeof(uint64_t));
++  EXPECT_EQ(regs[0], tls);
++
++  // The length must be a multiple of the register size.
++  iov.iov_len = sizeof(uint32_t);
++  EXPECT_THAT(ptrace(PTRACE_GETREGSET, child_pid, NT_ARM_TLS, &iov),
++              SyscallFailsWithErrno(EINVAL));
++  EXPECT_THAT(ptrace(PTRACE_SETREGSET, child_pid, NT_ARM_TLS, &iov),
++              SyscallFailsWithErrno(EINVAL));
++
++  regs[0] = kNewTLS;
++  iov.iov_len = sizeof(uint64_t);
++  ASSERT_THAT(ptrace(PTRACE_SETREGSET, child_pid, NT_ARM_TLS, &iov),
++              SyscallSucceeds());
++  EXPECT_EQ(iov.iov_len, sizeof(uint64_t));
++
++  regs[0] = 0;
++  ASSERT_THAT(ptrace(PTRACE_GETREGSET, child_pid, NT_ARM_TLS, &iov),
++              SyscallSucceeds());
++  EXPECT_EQ(regs[0], kNewTLS);
++
++  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
++  ASSERT_THAT(waitpid(child_pid, &status, 0),
++              SyscallSucceedsWithValue(child_pid));
++  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
++      << " status " << status;
++}
+ #endif
+ 
+ #if defined(__x86_64__)
