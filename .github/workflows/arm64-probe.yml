@@ -1,0 +1,35 @@
+name: arm64-probe
+on:
+  push:
+    branches: ['ci-test/arm64-*']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup
+        run: |
+          set -ex
+          sudo apt-get update -qq && sudo apt-get install -qq -y gdb >/dev/null
+          URL=https://storage.googleapis.com/gvisor/releases/release/latest/aarch64
+          mkdir /tmp/rs && cd /tmp/rs
+          curl -sSfO $URL/gvisor.tar.bz2 -O $URL/gvisor.tar.bz2.sha512
+          sha512sum -c gvisor.tar.bz2.sha512
+          tar xjf gvisor.tar.bz2 && find . -name runsc -type f
+          sudo install -m755 "$(find . -name runsc -type f | head -1)" /usr/local/bin/runsc
+          runsc --version
+          mkdir /tmp/p && cd "$GITHUB_WORKSPACE"
+          gcc -O1 -Wall -o /tmp/p/regs regs.c
+          gcc -g -O0 -pthread -o /tmp/p/threads threads.c
+          uname -r; gdb --version | head -1
+      - name: regs native
+        run: /tmp/p/regs
+      - name: regs runsc
+        run: sudo runsc --network=none do /tmp/p/regs
+      - name: gdb native
+        run: cd /tmp/p && timeout 60 gdb -nx -batch -ex 'break stop_here' -ex run -ex 'info threads' -ex 'thread apply all -s p tlsvar' -ex 'p $v8.b.u[0]' -ex 'generate-core-file /tmp/core.native' ./threads 2>&1 | tail -30
+      - name: gdb runsc
+        run: sudo runsc --network=none do sh -c "cd /tmp/p && timeout 90 gdb -nx -batch -ex 'break stop_here' -ex run -ex 'info threads' -ex 'thread apply all -s p tlsvar' -ex 'p \$v8.b.u[0]' -ex 'generate-core-file /tmp/core.gv' ./threads 2>&1 | tail -30"
