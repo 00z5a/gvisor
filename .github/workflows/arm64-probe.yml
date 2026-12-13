@@ -11,6 +11,8 @@ jobs:
         with: {path: probe}
       - uses: actions/checkout@v4
         with: {repository: gvisor/gvisor, ref: 9513d116c605c109eca6c359f3106895fad76a61, path: src}
+      - name: allow user namespaces on this throwaway runner
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: unfixed code with new tests (expected to fail)
         working-directory: src
         run: |
@@ -38,8 +40,11 @@ jobs:
       - name: gdb unfixed and fixed
         run: |
           cd go
+          u=https://storage.googleapis.com/gvisor/releases/release/latest/aarch64
+          mkdir /tmp/rel && (cd /tmp/rel && curl -fsSLO $u/gvisor.tar.bz2 -O $u/gvisor.tar.bz2.sha512 && sha512sum -c gvisor.tar.bz2.sha512 && mkdir x && tar xjf gvisor.tar.bz2 -C x)
           build() {
-            mkdir -p /tmp/$1/gvisor-bin
+            mkdir -p /tmp/$1
+            cp -r /tmp/rel/x/gvisor-bin /tmp/$1/gvisor-bin
             CGO_ENABLED=0 go build -o /tmp/$1/runsc ./runsc
             CGO_ENABLED=0 go build -o /tmp/$1/gvisor-bin/gvisor_sentry ./runsc/cmd/sentry
             gcc -Os -ffreestanding -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
