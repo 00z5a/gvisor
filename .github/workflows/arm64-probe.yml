@@ -15,12 +15,12 @@ jobs:
         working-directory: src
         run: |
           git apply ../probe/test.patch
-          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no" || echo "RED_EXIT=$?"
+          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap_directfs" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no" || echo "RED_EXIT=$?"
       - name: fixed code
         working-directory: src
         run: |
           git checkout -q . && git apply ../probe/fix.patch
-          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no"
+          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap_directfs" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no"
   gdb:
     runs-on: ubuntu-24.04-arm
     steps:
@@ -42,6 +42,9 @@ jobs:
             mkdir -p /tmp/$1/gvisor-bin
             CGO_ENABLED=0 go build -o /tmp/$1/runsc ./runsc
             CGO_ENABLED=0 go build -o /tmp/$1/gvisor-bin/gvisor_sentry ./runsc/cmd/sentry
+            gcc -Os -ffreestanding -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
+              -static -nostdlib -nostartfiles -Wl,--build-id=none -Wl,--gc-sections -Wl,-n -Wl,-s \
+              -o /tmp/$1/gvisor-bin/gvisor-sentry-prewarmer runsc/prewarmer/prewarmer.c
           }
           build before
           git apply --exclude='test/*' ../probe/fix.patch
