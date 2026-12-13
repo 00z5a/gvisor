@@ -26,8 +26,9 @@ int main(void) {
   pid_t c = fork();
   if (c == 0) {
     ptrace(PTRACE_TRACEME, 0, 0, 0);
+    pid_t self = getpid();
     register long x8 asm("x8") = SYS_kill;
-    register long x0 asm("x0") = getpid();
+    register long x0 asm("x0") = self;
     register long x1 asm("x1") = SIGSTOP;
     asm volatile("movi v8.16b, #0x5a\n svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "v8", "memory");
     /* syscall-change test */

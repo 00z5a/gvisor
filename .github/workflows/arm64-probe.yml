@@ -18,8 +18,8 @@ jobs:
           mkdir /tmp/rs && cd /tmp/rs
           curl -sSfO $URL/gvisor.tar.bz2 -O $URL/gvisor.tar.bz2.sha512
           sha512sum -c gvisor.tar.bz2.sha512
-          tar xjf gvisor.tar.bz2 && find . -name runsc -type f
-          sudo install -m755 "$(find . -name runsc -type f | head -1)" /usr/local/bin/runsc
+          sudo tar xjf gvisor.tar.bz2 -C /usr/local/bin
+          find /usr/local/bin -newer gvisor.tar.bz2.sha512 | head
           runsc --version
           mkdir /tmp/p && cd "$GITHUB_WORKSPACE"
           gcc -O1 -Wall -o /tmp/p/regs regs.c
