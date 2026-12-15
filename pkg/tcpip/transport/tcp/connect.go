@@ -704,6 +704,11 @@ func (h *handshake) transitionToStateEstablishedLocked(s *segment) {
 
 	h.ep.setEndpointState(StateEstablished)
 
+	// SO_KEEPALIVE may have been enabled before the connection existed, when
+	// there was nothing to time. Start the timer now: the peer may never send
+	// another segment to start it.
+	h.ep.resetKeepaliveTimer(true /* receivedData */)
+
 	// Completing the 3-way handshake is an indication that the route is valid
 	// and the remote is reachable as the only way we can complete a handshake
 	// is if our SYN reached the remote and their ACK reached us.

@@ -6773,6 +6773,34 @@ func TestEndpointSetCongestionControl(t *testing.T) {
 	}
 }
 
+// TestKeepaliveSetBeforeConnect checks that keepalive probes are sent on an
+// idle connection when SO_KEEPALIVE was enabled before the handshake.
+func TestKeepaliveSetBeforeConnect(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	c.Create(-1 /* epRcvBuf */)
+	keepAliveIdleOpt := tcpip.KeepaliveIdleOption(100 * time.Millisecond)
+	if err := c.EP.SetSockOpt(&keepAliveIdleOpt); err != nil {
+		t.Fatalf("c.EP.SetSockOpt(&%T(%d)): %s", keepAliveIdleOpt, keepAliveIdleOpt, err)
+	}
+	c.EP.SocketOptions().SetKeepAlive(true)
+	c.Connect(context.TestInitialSequenceNumber, 30000, nil /* options */)
+
+	// Nothing else is sent in either direction, so the next packet has to be
+	// a keepalive probe.
+	b := c.GetPacket()
+	defer b.Release()
+	checker.IPv4(t, b,
+		checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)),
+			checker.TCPAckNum(uint32(context.TestInitialSequenceNumber)+1),
+			checker.TCPFlags(header.TCPFlagAck),
+		),
+	)
+}
+
 func TestKeepalive(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
