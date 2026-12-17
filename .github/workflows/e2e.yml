@@ -1,0 +1,37 @@
+name: tcp-restore-keepalive
+on:
+  push:
+    branches: [ci-test/tcp-restore-keepalive]
+permissions:
+  contents: read
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: probe}
+      - uses: actions/checkout@v4
+        with: {repository: gvisor/gvisor, ref: c2fb5b1297c37e37e8910a7ee2f7696355efca59, path: src}
+      - name: build
+        working-directory: src
+        run: |
+          set -e
+          mkdir -p /tmp/t-before /tmp/t-after /tmp/out/before /tmp/out/after /tmp/out/rootfs
+          b() { make copy TARGETS=//debian:gvisor-release-tar-bz2 OPTIONS="-c opt" DESTINATION=/tmp/t-$1/ > /tmp/$1.log 2>&1 || { tail -60 /tmp/$1.log; exit 1; }; tar xjf /tmp/t-$1/*.tar.bz2 -C /tmp/out/$1; }
+          b before
+          git apply --index ../probe/0001-*.patch
+          test "$(git write-tree)" = 7cd655777fa9378591c50a47443ecec2659e369e
+          b after
+          docker run --name rootfs python:3.12-slim true && docker export rootfs | tar x -C /tmp/out/rootfs --exclude='dev/*'
+      - name: e2e
+        run: |
+          command -v tcpdump || sudo apt-get install -y -qq tcpdump >/dev/null
+          sudo bash probe/e2e.sh /tmp/out
+      - name: bazel tests
+        working-directory: src
+        run: set -o pipefail; make test TARGETS="//pkg/tcpip/transport/tcp/..." OPTIONS="--test_output=errors" 2>&1 | grep -E 'PASSED|FAILED|Executed|ERROR|tcp_migration' | tail -40
+      - name: pack
+        run: sudo chown -R $(id -u) /tmp/out && chmod -R u+rwX /tmp/out && tar cJf /tmp/e2e.tar.xz -C /tmp/out .
+      - uses: actions/upload-artifact@v4
+        with: {name: e2e-x86, path: /tmp/e2e.tar.xz, compression-level: 0, retention-days: 14}

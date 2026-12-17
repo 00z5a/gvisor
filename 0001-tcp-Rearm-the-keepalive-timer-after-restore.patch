@@ -1,0 +1,136 @@
+From 8a7dc0f041c50ccd6666ab6605d5f86200d71da8 Mon Sep 17 00:00:00 2001
+From: Dezhen Lu <dev@dezhen.lu>
+Date: Thu, 17 Dec 2026 22:59:32 +0100
+Subject: [PATCH] tcp: Rearm the keepalive timer after restore
+
+Endpoint.Restore initializes the keepalive timer but does not start it.
+Only a segment from the peer or new data starts it again, so an idle
+connection with SO_KEEPALIVE that is restored never sends a keepalive
+probe. If the peer is gone, the connection stays established forever.
+
+Start the timer when a connected endpoint is restored. Replies to probes
+sent before save are lost, so the count of unanswered probes starts again
+at zero.
+---
+ pkg/tcpip/transport/tcp/endpoint_state.go     |  6 ++
+ .../tcp/test/e2e/tcp_migration_test.go        | 87 +++++++++++++++++++
+ 2 files changed, 93 insertions(+)
+
+diff --git a/pkg/tcpip/transport/tcp/endpoint_state.go b/pkg/tcpip/transport/tcp/endpoint_state.go
+index fd19198..28c5758 100644
+--- a/pkg/tcpip/transport/tcp/endpoint_state.go
++++ b/pkg/tcpip/transport/tcp/endpoint_state.go
+@@ -302,6 +302,12 @@ func (e *Endpoint) Restore(s *stack.Stack) {
+ 			// Rearm the timer for an ACK that was delayed at save.
+ 			e.snd.ackTimer.enable(delayedAckTimeout)
+ 		}
++		if epState != StateTimeWait {
++			// Rearm the keepalive timer, as an idle peer may never send the
++			// segment that would rearm it. Replies to probes sent before save
++			// are lost, so this does not count those probes.
++			e.resetKeepaliveTimer(true /* receivedData */)
++		}
+ 		e.mu.Unlock()
+ 		e.requeueOnRestore()
+ 		connectedLoading.Done()
+diff --git a/pkg/tcpip/transport/tcp/test/e2e/tcp_migration_test.go b/pkg/tcpip/transport/tcp/test/e2e/tcp_migration_test.go
+index 513bf93..061f999 100644
+--- a/pkg/tcpip/transport/tcp/test/e2e/tcp_migration_test.go
++++ b/pkg/tcpip/transport/tcp/test/e2e/tcp_migration_test.go
+@@ -932,6 +932,93 @@ func TestRestoreRetransmitTimer(t *testing.T) {
+ 	}
+ }
+ 
++// TestRestoreKeepalive checks that an idle connection with SO_KEEPALIVE still
++// detects a dead peer after restore.
++func TestRestoreKeepalive(t *testing.T) {
++	const (
++		idle     = 10 * time.Second
++		interval = 2 * time.Second
++		count    = 3
++	)
++	for _, tc := range []struct {
++		name string
++		// probesBeforeSave is the number of unanswered keepalive probes
++		// that the endpoint sends before save.
++		probesBeforeSave int
++	}{
++		{name: "Idle"},
++		{name: "UnansweredProbes", probesBeforeSave: count},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			clock := faketime.NewManualClock()
++			c := testcontext.NewWithOpts(t, testcontext.Options{
++				EnableV4: true,
++				MTU:      e2e.DefaultMTU,
++				Clock:    clock,
++			})
++			defer c.Cleanup()
++			c.Stack().SetAllowLiveTCPMigration(true)
++			c.Stack().SetRemoveConf(true)
++
++			c.CreateConnected(testcontext.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
++			idleOpt := tcpip.KeepaliveIdleOption(idle)
++			intervalOpt := tcpip.KeepaliveIntervalOption(interval)
++			for _, opt := range []tcpip.SettableSocketOption{&idleOpt, &intervalOpt} {
++				if err := c.EP.SetSockOpt(opt); err != nil {
++					t.Fatalf("SetSockOpt(%T): %v", opt, err)
++				}
++			}
++			if err := c.EP.SetSockOptInt(tcpip.KeepaliveCountOption, count); err != nil {
++				t.Fatalf("SetSockOptInt(KeepaliveCountOption, %d): %v", count, err)
++			}
++			c.EP.SocketOptions().SetKeepAlive(true)
++
++			for i, d := 0, idle; i < tc.probesBeforeSave; i, d = i+1, interval {
++				clock.Advance(d)
++				b := c.GetPacketNonBlocking()
++				if b == nil {
++					t.Fatalf("keepalive probe %d not sent before save", i)
++				}
++				b.Release()
++			}
++
++			restoredStack, ep := saveAndRestore(t, c)
++			// The restored stack uses the saved clock.
++			restoredClock := restoredStack.Clock().(*faketime.ManualClock)
++			for i, d := 0, idle; i < count; i, d = i+1, interval {
++				restoredClock.Advance(d - time.Nanosecond)
++				if pkt := ep.Read(); pkt != nil {
++					pkt.DecRef()
++					t.Fatalf("segment sent before keepalive probe %d was due", i)
++				}
++				restoredClock.Advance(time.Nanosecond)
++				pkt := ep.Read()
++				if pkt == nil {
++					t.Fatalf("keepalive probe %d not sent after restore", i)
++				}
++				v := pkt.ToView()
++				pkt.DecRef()
++				checker.IPv4(t, v,
++					checker.PayloadLen(header.TCPMinimumSize),
++					checker.TCP(
++						checker.DstPort(testcontext.TestPort),
++						checker.TCPSeqNum(uint32(c.IRS)),
++						checker.TCPFlags(header.TCPFlagAck),
++					),
++				)
++				v.Release()
++			}
++			if got := restoredStack.Stats().TCP.EstablishedTimedout.Value(); got != 0 {
++				t.Fatalf("got %d established connection timeouts before the last probe expired, want 0", got)
++			}
++			restoredClock.Advance(interval)
++			if got := restoredStack.Stats().TCP.EstablishedTimedout.Value(); got != 1 {
++				t.Errorf("got %d established connection timeouts, want 1", got)
++			}
++		})
++	}
++}
++
+ // saveAndRestore saves c's stack and restores it on a new stack with one NIC
+ // that has the same address and a default route.
+ func saveAndRestore(t *testing.T, c *testcontext.Context) (*stack.Stack, *channel.Endpoint) {
+-- 
+2.50.1 (Apple Git-155)
+
