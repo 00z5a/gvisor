@@ -1,4 +1,4 @@
-From 8a7dc0f041c50ccd6666ab6605d5f86200d71da8 Mon Sep 17 00:00:00 2001
+From 9f57f0f81afd27db77142c453faccb6649f54066 Mon Sep 17 00:00:00 2001
 From: Dezhen Lu <dev@dezhen.lu>
 Date: Thu, 17 Dec 2026 22:59:32 +0100
 Subject: [PATCH] tcp: Rearm the keepalive timer after restore
@@ -12,9 +12,9 @@ Start the timer when a connected endpoint is restored. Replies to probes
 sent before save are lost, so the count of unanswered probes starts again
 at zero.
 ---
- pkg/tcpip/transport/tcp/endpoint_state.go     |  6 ++
- .../tcp/test/e2e/tcp_migration_test.go        | 87 +++++++++++++++++++
- 2 files changed, 93 insertions(+)
+ pkg/tcpip/transport/tcp/endpoint_state.go     |   6 +
+ .../tcp/test/e2e/tcp_migration_test.go        | 133 ++++++++++++++++++
+ 2 files changed, 139 insertions(+)
 
 diff --git a/pkg/tcpip/transport/tcp/endpoint_state.go b/pkg/tcpip/transport/tcp/endpoint_state.go
 index fd19198..28c5758 100644
@@ -34,10 +34,10 @@ index fd19198..28c5758 100644
  		e.requeueOnRestore()
  		connectedLoading.Done()
 diff --git a/pkg/tcpip/transport/tcp/test/e2e/tcp_migration_test.go b/pkg/tcpip/transport/tcp/test/e2e/tcp_migration_test.go
-index 513bf93..061f999 100644
+index 513bf93..2fca660 100644
 --- a/pkg/tcpip/transport/tcp/test/e2e/tcp_migration_test.go
 +++ b/pkg/tcpip/transport/tcp/test/e2e/tcp_migration_test.go
-@@ -932,6 +932,93 @@ func TestRestoreRetransmitTimer(t *testing.T) {
+@@ -932,6 +932,139 @@ func TestRestoreRetransmitTimer(t *testing.T) {
  	}
  }
  
@@ -125,6 +125,52 @@ index 513bf93..061f999 100644
 +				t.Errorf("got %d established connection timeouts, want 1", got)
 +			}
 +		})
++	}
++}
++
++// TestRestoreKeepaliveTimeWait checks that an endpoint in TIME-WAIT does not
++// send keepalive probes after restore.
++func TestRestoreKeepaliveTimeWait(t *testing.T) {
++	const idle = 5 * time.Second
++	c := testcontext.NewWithOpts(t, testcontext.Options{
++		EnableV4: true,
++		MTU:      e2e.DefaultMTU,
++		Clock:    faketime.NewManualClock(),
++	})
++	defer c.Cleanup()
++	c.Stack().SetAllowLiveTCPMigration(true)
++	c.Stack().SetRemoveConf(true)
++
++	c.CreateConnected(testcontext.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
++	idleOpt := tcpip.KeepaliveIdleOption(idle)
++	if err := c.EP.SetSockOpt(&idleOpt); err != nil {
++		t.Fatalf("SetSockOpt(%T): %v", idleOpt, err)
++	}
++	c.EP.SocketOptions().SetKeepAlive(true)
++
++	if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
++		t.Fatalf("Shutdown: %v", err)
++	}
++	c.GetPacket().Release()
++	c.SendPacket(nil, &testcontext.Headers{
++		SrcPort: testcontext.TestPort,
++		DstPort: c.Port,
++		Flags:   header.TCPFlagFin | header.TCPFlagAck,
++		SeqNum:  seqnum.Value(testcontext.TestInitialSequenceNumber).Add(1),
++		AckNum:  c.IRS.Add(2),
++		RcvWnd:  30000,
++	})
++	// The ACK of the peer's FIN.
++	c.GetPacket().Release()
++	if got := tcp.EndpointState(c.EP.State()); got != tcp.StateTimeWait {
++		t.Fatalf("got endpoint state %s before save, want %s", got, tcp.StateTimeWait)
++	}
++
++	restoredStack, ep := saveAndRestore(t, c)
++	restoredStack.Clock().(*faketime.ManualClock).Advance(2 * idle)
++	if pkt := ep.Read(); pkt != nil {
++		pkt.DecRef()
++		t.Error("segment sent in TIME-WAIT after restore")
 +	}
 +}
 +

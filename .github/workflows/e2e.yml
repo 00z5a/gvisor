@@ -21,7 +21,7 @@ jobs:
           b() { make copy TARGETS=//debian:gvisor-release-tar-bz2 OPTIONS="-c opt" DESTINATION=/tmp/t-$1/ > /tmp/$1.log 2>&1 || { tail -60 /tmp/$1.log; exit 1; }; tar xjf /tmp/t-$1/*.tar.bz2 -C /tmp/out/$1; }
           b before
           git apply --index ../probe/0001-*.patch
-          test "$(git write-tree)" = 7cd655777fa9378591c50a47443ecec2659e369e
+          test "$(git write-tree)" = 7fd6dec8f0c51afa857119b28f14d2cb04f4eed1
           b after
           docker run --name rootfs python:3.12-slim true && docker export rootfs | tar x -C /tmp/out/rootfs --exclude='dev/*'
       - name: e2e
