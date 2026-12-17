@@ -1,0 +1,117 @@
+From 03a7e5013a5dd8d4d1f02721bf274f10acbdaff5 Mon Sep 17 00:00:00 2001
+From: Dezhen Lu <dev@dezhen.lu>
+Date: Thu, 17 Dec 2026 23:50:43 +0100
+Subject: [PATCH] fragmentation: Search reassembly holes from the end
+
+Each fragment searches the holes of its datagram from the first one.
+Filled holes stay in the list and new holes are added at the end, so a
+datagram whose fragments arrive in order or in reverse order needs
+O(n^2) hole checks in total. A 64 KiB datagram in 8-byte fragments
+takes 8191 fragments and about 33 million checks.
+
+Holes do not overlap, so the search order does not change the result.
+Search from the end, where the hole that the next in-order or
+reverse-order fragment fills is.
+
+Add a benchmark for in-order, reverse and random fragment order.
+
+Updates #4698
+---
+ .../fragmentation/fragmentation_test.go       | 59 +++++++++++++++++++
+ .../internal/fragmentation/reassembler.go     |  6 +-
+ 2 files changed, 64 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/tcpip/network/internal/fragmentation/fragmentation_test.go b/pkg/tcpip/network/internal/fragmentation/fragmentation_test.go
+index fb4a96a..3d3deab 100644
+--- a/pkg/tcpip/network/internal/fragmentation/fragmentation_test.go
++++ b/pkg/tcpip/network/internal/fragmentation/fragmentation_test.go
+@@ -16,6 +16,9 @@ package fragmentation
+ 
+ import (
+ 	"errors"
++	"fmt"
++	"math/rand/v2"
++	"slices"
+ 	"testing"
+ 	"time"
+ 
+@@ -773,3 +776,59 @@ func TestFragmentSurvivesReleaseJob(t *testing.T) {
+ 	// fail.
+ 	resPkt.DecRef()
+ }
++
++func BenchmarkProcess(b *testing.B) {
++	// A 65528-byte datagram in fragments of a typical size, and in the
++	// smallest fragments that IP allows.
++	const (
++		blockSize    = 8
++		datagramSize = 65528
++	)
++	for _, fragSize := range []int{1480, blockSize} {
++		n := (datagramSize + fragSize - 1) / fragSize
++		pkts := make([]*stack.PacketBuffer, n)
++		for i := range pkts {
++			size := min(fragSize, datagramSize-i*fragSize)
++			pkts[i] = stack.NewPacketBuffer(stack.PacketBufferOptions{
++				Payload: buffer.MakeWithView(buffer.NewViewSize(size)),
++			})
++		}
++		for _, order := range []string{"InOrder", "Reverse", "Random"} {
++			idx := make([]int, n)
++			for i := range idx {
++				idx[i] = i
++			}
++			switch order {
++			case "Reverse":
++				slices.Reverse(idx)
++			case "Random":
++				rand.New(rand.NewPCG(1, 2)).Shuffle(n, func(i, j int) { idx[i], idx[j] = idx[j], idx[i] })
++			}
++			b.Run(fmt.Sprintf("%dx%dB/%s", n, fragSize, order), func(b *testing.B) {
++				f := NewFragmentation(blockSize, HighFragThreshold, LowFragThreshold, reassembleTimeout, &faketime.NullClock{}, nil)
++				defer f.Release()
++				for b.Loop() {
++					var res *stack.PacketBuffer
++					for _, i := range idx {
++						first := uint16(i * fragSize)
++						last := first + uint16(pkts[i].Data().Size()) - 1
++						pkt, _, done, err := f.Process(FragmentID{}, first, last, i != n-1, 0, pkts[i])
++						if err != nil {
++							b.Fatalf("Process(_, %d, %d, ...): %v", first, last, err)
++						}
++						if done {
++							res = pkt
++						}
++					}
++					if res == nil {
++						b.Fatal("datagram not reassembled")
++					}
++					res.DecRef()
++				}
++			})
++		}
++		for _, p := range pkts {
++			p.DecRef()
++		}
++	}
++}
+diff --git a/pkg/tcpip/network/internal/fragmentation/reassembler.go b/pkg/tcpip/network/internal/fragmentation/reassembler.go
+index 19758e4..f2c6780 100644
+--- a/pkg/tcpip/network/internal/fragmentation/reassembler.go
++++ b/pkg/tcpip/network/internal/fragmentation/reassembler.go
+@@ -98,7 +98,11 @@ func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *s
+ 
+ 	var holeFound bool
+ 	var memConsumed int
+-	for i := range r.holes {
++	// Holes do not overlap, so at most one hole can hold the fragment and the
++	// order of the search does not change the result. Search from the end:
++	// when fragments arrive in order or in reverse order, the hole that the
++	// next fragment fills is the last one added.
++	for i := len(r.holes) - 1; i >= 0; i-- {
+ 		currentHole := &r.holes[i]
+ 
+ 		if last < currentHole.first || currentHole.last < first {
+-- 
+2.50.1 (Apple Git-155)
+

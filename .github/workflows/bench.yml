@@ -1,0 +1,71 @@
+name: frag-reassembly-scan
+on:
+  push:
+    branches: [ci-test/frag-reassembly-scan]
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: probe}
+      - uses: actions/checkout@v4
+        with: {repository: gvisor/gvisor, ref: c2fb5b1297c37e37e8910a7ee2f7696355efca59, path: master}
+      - uses: actions/checkout@v4
+        with: {repository: gvisor/gvisor, ref: go, path: go}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go/go.mod, cache: false}
+      - name: prepare
+        run: |
+          set -e
+          F=pkg/tcpip/network/internal/fragmentation
+          echo "go branch $(git -C go rev-parse HEAD)"; lscpu | grep -E 'Model name|^CPU\(s\)'
+          cmp master/$F/reassembler.go go/$F/reassembler.go
+          cmp master/$F/fragmentation.go go/$F/fragmentation.go
+          cp master/$F/*_test.go go/$F/
+          cp -r master/pkg/tcpip/network/internal/testutil go/pkg/tcpip/network/internal/
+          rm -f go/pkg/tcpip/network/internal/testutil/BUILD
+          cd go
+          git apply ../probe/0001-*.patch
+          cp $F/reassembler.go /tmp/after.go
+          git show HEAD:$F/reassembler.go > /tmp/before.go
+          go test -c -o /tmp/after.test ./$F
+          cp /tmp/before.go $F/reassembler.go
+          go test -c -o /tmp/before.test ./$F
+          cp /tmp/after.go $F/reassembler.go
+      - name: unit tests
+        working-directory: go
+        run: |
+          set -e
+          go test -count=3 -race ./pkg/tcpip/network/internal/fragmentation/
+          go vet ./pkg/tcpip/network/internal/fragmentation/
+      - name: bench
+        run: |
+          set -e
+          cd go/pkg/tcpip/network/internal/fragmentation
+          for i in $(seq 10); do
+            /tmp/before.test -test.run '^$' -test.bench BenchmarkProcess -test.benchmem -test.count 1 >> /tmp/before.txt
+            /tmp/after.test -test.run '^$' -test.bench BenchmarkProcess -test.benchmem -test.count 1 >> /tmp/after.txt
+          done
+          cd "$GITHUB_WORKSPACE/go"; go run golang.org/x/perf/cmd/benchstat@latest /tmp/before.txt /tmp/after.txt
+  bazel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: probe}
+      - uses: actions/checkout@v4
+        with: {repository: gvisor/gvisor, ref: c2fb5b1297c37e37e8910a7ee2f7696355efca59, path: src}
+      - name: bazel tests
+        working-directory: src
+        run: |
+          set -eo pipefail
+          git apply --index ../probe/0001-*.patch
+          test "$(git write-tree)" = 9b6bdf2cb787e1440e4f25c1fc59210431c20582
+          make test TARGETS="//pkg/tcpip/network/... //pkg/tcpip/stack/... //pkg/tcpip/tests/integration/..." OPTIONS="--test_output=errors" 2>&1 | grep -E 'PASSED|FAILED|Executed|ERROR|fragment'
