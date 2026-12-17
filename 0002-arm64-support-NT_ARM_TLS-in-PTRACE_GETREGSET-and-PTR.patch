@@ -1,3 +1,80 @@
+From e489c6e0000eeb3512395db576d165e2be6fe32b Mon Sep 17 00:00:00 2001
+From: Dezhen Lu <dev@dezhen.lu>
+Date: Sun, 13 Dec 2026 10:16:40 +0100
+Subject: [PATCH 2/2] arm64: support NT_ARM_TLS in PTRACE_GETREGSET and
+ PTRACE_SETREGSET
+
+Both failed with EINVAL, so debuggers could not find a tracee's
+thread-local storage: gdb reported "Cannot find thread-local variables on
+this target" and disabled thread debugging.
+---
+ pkg/sentry/arch/arch_aarch64.go | 31 ++++++++++++++++
+ test/syscalls/linux/ptrace.cc   | 66 +++++++++++++++++++++++++++++++++
+ 2 files changed, 97 insertions(+)
+
+diff --git a/pkg/sentry/arch/arch_aarch64.go b/pkg/sentry/arch/arch_aarch64.go
+index 2b05024..15e021d 100644
+--- a/pkg/sentry/arch/arch_aarch64.go
++++ b/pkg/sentry/arch/arch_aarch64.go
+@@ -24,6 +24,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/abi/linux"
+ 	"gvisor.dev/gvisor/pkg/cpuid"
+ 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
++	"gvisor.dev/gvisor/pkg/hostarch"
+ 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
+ 	rpb "gvisor.dev/gvisor/pkg/sentry/arch/registers_go_proto"
+ )
+@@ -222,6 +223,11 @@ const (
+ 	_NT_ARM_TLS  = 0x401
+ )
+ 
++// ptraceTLSRegSize is the size of the only register, TPIDR_EL0, in the
++// NT_ARM_TLS register set. Linux has a second one, TPIDR2_EL0, on kernels with
++// SME support, which we do not have.
++const ptraceTLSRegSize = 8
++
+ // PtraceGetRegSet implements Context.PtraceGetRegSet.
+ func (s *State) PtraceGetRegSet(regset uintptr, dst io.Writer, maxlen int, _ cpuid.FeatureSet) (int, error) {
+ 	switch regset {
+@@ -239,6 +245,18 @@ func (s *State) PtraceGetRegSet(regset uintptr, dst io.Writer, maxlen int, _ cpu
+ 		buf := make([]byte, regs.SizeBytes())
+ 		regs.MarshalBytes(buf)
+ 		return dst.Write(buf[:maxlen])
++	case _NT_ARM_TLS:
++		// Linux requires a multiple of the register size
++		// (kernel/ptrace.c:ptrace_regset()).
++		if maxlen%ptraceTLSRegSize != 0 {
++			return 0, linuxerr.EINVAL
++		}
++		if maxlen == 0 {
++			return 0, nil
++		}
++		var buf [ptraceTLSRegSize]byte
++		hostarch.ByteOrder.PutUint64(buf[:], s.Regs.TPIDR_EL0)
++		return dst.Write(buf[:])
+ 	default:
+ 		return 0, linuxerr.EINVAL
+ 	}
+@@ -252,6 +270,19 @@ func (s *State) PtraceSetRegSet(regset uintptr, src io.Reader, maxlen int, _ cpu
+ 			return 0, linuxerr.EFAULT
+ 		}
+ 		return s.PtraceSetRegs(src)
++	case _NT_ARM_TLS:
++		if maxlen%ptraceTLSRegSize != 0 {
++			return 0, linuxerr.EINVAL
++		}
++		if maxlen == 0 {
++			return 0, nil
++		}
++		var buf [ptraceTLSRegSize]byte
++		if _, err := io.ReadFull(src, buf[:]); err != nil {
++			return 0, err
++		}
++		s.Regs.TPIDR_EL0 = hostarch.ByteOrder.Uint64(buf[:])
++		return len(buf), nil
+ 	default:
+ 		return 0, linuxerr.EINVAL
+ 	}
 diff --git a/test/syscalls/linux/ptrace.cc b/test/syscalls/linux/ptrace.cc
 index f0ce851..ceb9f46 100644
 --- a/test/syscalls/linux/ptrace.cc
@@ -82,3 +159,6 @@ index f0ce851..ceb9f46 100644
  #endif
  
  #if defined(__x86_64__)
+-- 
+2.50.1 (Apple Git-155)
+

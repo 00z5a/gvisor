@@ -1,25 +1,55 @@
-name: amd64-verify
+name: arm64-e2e-build
 on:
   push:
     branches: [ci-test/arm64-ptrace-probe]
+permissions:
+  contents: read
 jobs:
-  syscall-tests-amd64:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with: {path: probe}
       - uses: actions/checkout@v4
         with: {repository: gvisor/gvisor, ref: 9513d116c605c109eca6c359f3106895fad76a61, path: src}
-      - name: allow user namespaces on this throwaway runner
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: unfixed code with new tests (expected to fail)
+      - name: rootfs
+        run: |
+          set -ex
+          mkdir -p /tmp/out/rootfs
+          docker run --name r ubuntu:24.04 sh -c 'apt-get update -qq && apt-get install -y -qq gdb >/dev/null && rm -rf /var/lib/apt/lists'
+          docker export r | tar x -C /tmp/out/rootfs --exclude='dev/*'
+          mkdir -p /tmp/out/rootfs/opt/p
+          gcc -g -O0 -o /tmp/out/rootfs/opt/p/loop probe/loop.c
+          cp probe/tls.sh /tmp/out/rootfs/opt/p/
+          cp probe/e2e.sh /tmp/out/
+      - name: build unfixed
         working-directory: src
         run: |
-          git apply ../probe/test.patch
-          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap_directfs" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no" || echo "RED_EXIT=$?"
-      - name: fixed code
+          set -e
+          make copy TARGETS=//debian:gvisor-release-tar-bz2 OPTIONS="-c opt" DESTINATION=/tmp/t-before/ > /tmp/build1.log 2>&1 || { tail -60 /tmp/build1.log; exit 1; }
+          mkdir -p /tmp/out/before && tar xjf /tmp/t-before/*.tar.bz2 -C /tmp/out/before
+          find /tmp/out/before | head -20
+      - name: build fixed and test binary
         working-directory: src
         run: |
-          git checkout -q . && git apply ../probe/fix.patch
-          make test TARGETS="//test/syscalls:ptrace_test_native //test/syscalls:ptrace_test_runsc_systrap_directfs" OPTIONS="--test_output=errors --test_env=GTEST_COLOR=no"
+          set -e
+          git apply --index ../probe/0001-*.patch ../probe/0002-*.patch
+          test "$(git write-tree)" = eefeb9c300b1e1cfece8103003c51266546b772b
+          make copy TARGETS=//debian:gvisor-release-tar-bz2 OPTIONS="-c opt" DESTINATION=/tmp/t-after/ > /tmp/build2.log 2>&1 || { tail -60 /tmp/build2.log; exit 1; }
+          mkdir -p /tmp/out/after && tar xjf /tmp/t-after/*.tar.bz2 -C /tmp/out/after
+          make copy TARGETS=//test/syscalls/linux:ptrace_test DESTINATION=/tmp/t-test/ > /tmp/build3.log 2>&1 || { tail -60 /tmp/build3.log; exit 1; }
+          cp /tmp/t-test/ptrace_test /tmp/out/rootfs/opt/p/
+          cmp /tmp/out/before/runsc /tmp/out/after/runsc && exit 1 || true
+          sha256sum /tmp/out/before/runsc /tmp/out/after/runsc /tmp/out/rootfs/opt/p/ptrace_test
+      - name: pack
+        run: |
+          sudo chown -R $(id -u) /tmp/out && chmod -R u+rwX /tmp/out
+          tar cJf /tmp/e2e.tar.xz -C /tmp/out . && ls -l /tmp/e2e.tar.xz
+      - uses: actions/upload-artifact@v4
+        with: {name: e2e, path: /tmp/e2e.tar.xz, compression-level: 0, retention-days: 14}
+      - name: dry run without root
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bash /tmp/out/e2e.sh /tmp/out
+          tail -n 25 /tmp/out/log-before/* 2>/dev/null | grep -i -E 'error|fatal|panic' | head -20 || true

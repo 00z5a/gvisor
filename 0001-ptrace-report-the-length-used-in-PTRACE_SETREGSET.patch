@@ -1,0 +1,29 @@
+From 735774fcc30dcd8b61c4bab060e2cc1a2f62b8a4 Mon Sep 17 00:00:00 2001
+From: Dezhen Lu <dev@dezhen.lu>
+Date: Sun, 13 Dec 2026 10:16:40 +0100
+Subject: [PATCH 1/2] ptrace: report the length used in PTRACE_SETREGSET
+
+Linux sets iov_len to the number of bytes of the register set that were
+used. gVisor instead set it to the number of bytes left over, so it was
+0 after writing a full register set from an exactly-sized buffer.
+---
+ pkg/sentry/kernel/ptrace.go | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/sentry/kernel/ptrace.go b/pkg/sentry/kernel/ptrace.go
+index a7fac0b..470a8bc 100644
+--- a/pkg/sentry/kernel/ptrace.go
++++ b/pkg/sentry/kernel/ptrace.go
+@@ -1485,7 +1485,8 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
+ 			return err
+ 		}
+ 		target.p.FullStateChanged()
+-		ar.End -= hostarch.Addr(n)
++		// As for PTRACE_GETREGSET, iov.len becomes the number of bytes used.
++		ar.End = ar.Start + hostarch.Addr(n)
+ 		return t.CopyOutIovecs(data, hostarch.AddrRangeSeqOf(ar))
+ 
+ 	case linux.PTRACE_GETSIGINFO:
+-- 
+2.50.1 (Apple Git-155)
+
