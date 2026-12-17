@@ -17,8 +17,8 @@ jobs:
         run: |
           set -ex
           mkdir -p /tmp/out/rootfs
-          docker run --name r ubuntu:24.04 sh -c 'apt-get update -qq && apt-get install -y -qq gdb >/dev/null && rm -rf /var/lib/apt/lists'
-          docker export r | tar x -C /tmp/out/rootfs --exclude='dev/*'
+          docker run --name rootfs ubuntu:24.04 sh -c 'apt-get update -qq && apt-get install -y -qq gdb >/dev/null && rm -rf /var/lib/apt/lists'
+          docker export rootfs | tar x -C /tmp/out/rootfs --exclude='dev/*'
           mkdir -p /tmp/out/rootfs/opt/p
           gcc -g -O0 -o /tmp/out/rootfs/opt/p/loop probe/loop.c
           cp probe/tls.sh /tmp/out/rootfs/opt/p/
