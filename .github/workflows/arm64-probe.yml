@@ -1,56 +1,21 @@
-name: arm64-e2e-build
+name: arm64-e2e-rootless
 on:
   push:
     branches: [ci-test/arm64-ptrace-probe]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
+  dry-run:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with: {path: probe}
-      - uses: actions/checkout@v4
-        with: {repository: gvisor/gvisor, ref: 9513d116c605c109eca6c359f3106895fad76a61, path: src}
-      - name: rootfs
+      - uses: actions/download-artifact@v4
+        with: {name: e2e, path: /tmp/a, run-id: 50166236934, github-token: "${{ github.token }}"}
+      - name: run without root
         run: |
-          set -ex
-          mkdir -p /tmp/out/rootfs
-          docker run --name rootfs ubuntu:24.04 sh -c 'apt-get update -qq && apt-get install -y -qq gdb >/dev/null && rm -rf /var/lib/apt/lists'
-          docker export rootfs | tar x -C /tmp/out/rootfs --exclude='dev/*'
-          mkdir -p /tmp/out/rootfs/opt/p
-          gcc -g -O0 -o /tmp/out/rootfs/opt/p/loop probe/loop.c
-          cp probe/tls.sh /tmp/out/rootfs/opt/p/
-          cp probe/e2e.sh /tmp/out/
-      - name: build unfixed
-        working-directory: src
-        run: |
-          set -e
-          mkdir -p /tmp/t-before /tmp/t-after /tmp/t-test
-          make copy TARGETS=//debian:gvisor-release-tar-bz2 OPTIONS="-c opt" DESTINATION=/tmp/t-before/ > /tmp/build1.log 2>&1 || { tail -60 /tmp/build1.log; exit 1; }
-          mkdir -p /tmp/out/before && tar xjf /tmp/t-before/*.tar.bz2 -C /tmp/out/before
-          find /tmp/out/before | head -20
-      - name: build fixed and test binary
-        working-directory: src
-        run: |
-          set -e
-          git apply --index ../probe/0001-*.patch ../probe/0002-*.patch
-          test "$(git write-tree)" = eefeb9c300b1e1cfece8103003c51266546b772b
-          make copy TARGETS=//debian:gvisor-release-tar-bz2 OPTIONS="-c opt" DESTINATION=/tmp/t-after/ > /tmp/build2.log 2>&1 || { tail -60 /tmp/build2.log; exit 1; }
-          mkdir -p /tmp/out/after && tar xjf /tmp/t-after/*.tar.bz2 -C /tmp/out/after
-          make copy TARGETS=//test/syscalls/linux:ptrace_test DESTINATION=/tmp/t-test/ > /tmp/build3.log 2>&1 || { tail -60 /tmp/build3.log; exit 1; }
-          cp /tmp/t-test/ptrace_test /tmp/out/rootfs/opt/p/
-          cmp /tmp/out/before/runsc /tmp/out/after/runsc && exit 1 || true
-          sha256sum /tmp/out/before/runsc /tmp/out/after/runsc /tmp/out/rootfs/opt/p/ptrace_test
-      - name: pack
-        run: |
-          sudo chown -R $(id -u) /tmp/out && chmod -R u+rwX /tmp/out
-          tar cJf /tmp/e2e.tar.xz -C /tmp/out . && ls -l /tmp/e2e.tar.xz
-      - uses: actions/upload-artifact@v4
-        with: {name: e2e, path: /tmp/e2e.tar.xz, compression-level: 0, retention-days: 14}
-      - name: dry run without root
-        run: |
+          mkdir /tmp/out && tar xJf /tmp/a/e2e.tar.xz -C /tmp/out
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          bash /tmp/out/e2e.sh /tmp/out
-          tail -n 25 /tmp/out/log-before/* 2>/dev/null | grep -i -E 'error|fatal|panic' | head -20 || true
+          bash e2e.sh /tmp/out
+          grep -h -i -E 'fatal|panic' /tmp/out/log-after/* | head -10 || true
