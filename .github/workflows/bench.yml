@@ -29,8 +29,9 @@ jobs:
           cmp master/$F/reassembler.go go/$F/reassembler.go
           cmp master/$F/fragmentation.go go/$F/fragmentation.go
           cp master/$F/*_test.go go/$F/
-          cp -r master/pkg/tcpip/network/internal/testutil go/pkg/tcpip/network/internal/
-          rm -f go/pkg/tcpip/network/internal/testutil/BUILD
+          for d in pkg/tcpip/network/internal/testutil pkg/tcpip/checker; do
+            mkdir -p go/$d; cp master/$d/*.go go/$d/; rm -f go/$d/*_test.go
+          done
           cd go
           git apply ../probe/0001-*.patch
           cp $F/reassembler.go /tmp/after.go
