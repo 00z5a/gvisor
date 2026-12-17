@@ -27,6 +27,7 @@ jobs:
         working-directory: src
         run: |
           set -e
+          mkdir -p /tmp/t-before /tmp/t-after /tmp/t-test
           make copy TARGETS=//debian:gvisor-release-tar-bz2 OPTIONS="-c opt" DESTINATION=/tmp/t-before/ > /tmp/build1.log 2>&1 || { tail -60 /tmp/build1.log; exit 1; }
           mkdir -p /tmp/out/before && tar xjf /tmp/t-before/*.tar.bz2 -C /tmp/out/before
           find /tmp/out/before | head -20
