@@ -31,8 +31,8 @@ P
   $R restore --detach --bundle "$B" --image-path="$B/img" $id > "$B/out2" 2>&1 < /dev/null; echo "restore rc=$?"
   sleep 20
   echo "segments sent by the sandbox in 20s after restore: $(grep -c ' IP ' "$B/cap")"; head -5 "$B/cap"
-  echo "application: $(cat "$B/out2" | grep . || echo 'still blocked in recv')"; echo "container: $($R state $id | grep '"status"')"
+  echo "application: $(tr -d '\0' < "$B/out2" | grep . || echo 'still blocked in recv')"; echo "container: $($R state $id | grep '"status"')"
   [ $peer = unreachable ] && iptables -D INPUT -i kah -j DROP
-  $R delete --force $id 2>/dev/null; kill $srv $cap 2>/dev/null; wait $srv $cap 2>/dev/null; }
+  $R delete --force $id 2>/dev/null; kill $srv $cap 2>/dev/null; wait $srv $cap 2>/dev/null; umount "$B/state/null-netns" 2>/dev/null; }
 for v in before after; do one $v unreachable; one $v alive; done
-ip netns del kans; ip link del kah 2>/dev/null; rm -rf "${W:?}"
+ip netns del kans; ip link del kah 2>/dev/null; rm -rf "${W:?}"; exit 0
