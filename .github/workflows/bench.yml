@@ -1,0 +1,69 @@
+name: tcp-setpipe
+on:
+  push:
+    branches: [ci-test/tcp-setpipe]
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: probe}
+      - uses: actions/checkout@v4
+        with: {repository: gvisor/gvisor, ref: c2fb5b1297c37e37e8910a7ee2f7696355efca59, path: master}
+      - uses: actions/checkout@v4
+        with: {repository: gvisor/gvisor, ref: go, path: go}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go/go.mod, cache: false}
+      - name: prepare
+        run: |
+          set -e
+          T=pkg/tcpip/transport/tcp
+          echo "go branch $(git -C go rev-parse HEAD)"; lscpu | grep -E 'Model name|^CPU\(s\)'
+          cmp master/$T/snd.go go/$T/snd.go
+          cmp master/$T/sack_scoreboard.go go/$T/sack_scoreboard.go
+          for f in master/$T/*_test.go; do grep -q '^package tcp$' $f && cp $f go/$T/; done
+          cd go
+          git apply ../probe/0001-*.patch
+          cp $T/snd.go /tmp/after.go
+          go test -c -o /tmp/after.test ./$T
+          git show HEAD:$T/snd.go > $T/snd.go
+          go test -c -o /tmp/before.test ./$T
+          cp /tmp/after.go $T/snd.go
+      - name: unit tests
+        working-directory: go
+        run: |
+          set -e
+          go test -count=1 -race ./pkg/tcpip/transport/tcp/
+          go test -count=20 -run 'TestLostBelowMatchesIsRangeLost|SACK|Sack' ./pkg/tcpip/transport/tcp/
+          go vet ./pkg/tcpip/transport/tcp/
+      - name: bench
+        run: |
+          set -e
+          cd go/pkg/tcpip/transport/tcp
+          for i in $(seq 10); do
+            /tmp/before.test -test.run '^$' -test.bench BenchmarkSetPipe -test.benchmem -test.count 1 >> /tmp/before.txt
+            /tmp/after.test -test.run '^$' -test.bench BenchmarkSetPipe -test.benchmem -test.count 1 >> /tmp/after.txt
+          done
+          cd "$GITHUB_WORKSPACE/go"; go run golang.org/x/perf/cmd/benchstat@latest /tmp/before.txt /tmp/after.txt
+  bazel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: probe}
+      - uses: actions/checkout@v4
+        with: {repository: gvisor/gvisor, ref: c2fb5b1297c37e37e8910a7ee2f7696355efca59, path: src}
+      - name: bazel tests
+        working-directory: src
+        run: |
+          set -eo pipefail
+          git apply --index ../probe/0001-*.patch
+          test "$(git write-tree)" = 7420fd8efaa348fcfe578a27425aa95832b3fdb5
+          make test TARGETS="//pkg/tcpip/transport/tcp/... //pkg/tcpip/tests/integration/..." OPTIONS="--test_output=errors" 2>&1 | grep -E 'PASSED|FAILED|Executed|ERROR|TIMEOUT'

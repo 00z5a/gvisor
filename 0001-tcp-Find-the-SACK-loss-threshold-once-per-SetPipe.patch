@@ -1,0 +1,190 @@
+From 6c0f1234194f8fb297bb1661e1ab34368273d62e Mon Sep 17 00:00:00 2001
+From: Dezhen Lu <dev@dezhen.lu>
+Date: Fri, 18 Dec 2026 10:00:50 +0100
+Subject: [PATCH] tcp: Find the SACK loss threshold once per SetPipe
+
+During SACK recovery, SetPipe runs on each ACK and calls IsRangeLost for
+each SMSS-sized range in flight that is not SACKed. Each call walks the
+scoreboard btree twice to count the SACK blocks above the range.
+
+SACK blocks do not overlap or touch, so a range that is not SACKed is lost
+exactly when it starts below the block at which the count from the highest
+block down reaches the loss threshold. The scoreboard does not change
+during SetPipe, so find that block once and compare each range with it.
+
+Add a test that the comparison agrees with IsRangeLost on random
+scoreboards, and a benchmark for SetPipe.
+---
+ pkg/tcpip/transport/tcp/sack_scoreboard.go    | 29 +++++++
+ .../transport/tcp/sack_scoreboard_test.go     | 83 +++++++++++++++++++
+ pkg/tcpip/transport/tcp/snd.go                |  5 +-
+ 3 files changed, 116 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/tcpip/transport/tcp/sack_scoreboard.go b/pkg/tcpip/transport/tcp/sack_scoreboard.go
+index cf1cc2f..6908a27 100644
+--- a/pkg/tcpip/transport/tcp/sack_scoreboard.go
++++ b/pkg/tcpip/transport/tcp/sack_scoreboard.go
+@@ -286,6 +286,35 @@ func (s *SACKScoreboard) IsLost(seq seqnum.Value) bool {
+ 	return s.IsRangeLost(header.SACKBlock{seq, seq.Add(1)})
+ }
+ 
++// lostBelow returns the sequence number below which IsRangeLost reports every
++// range that is not SACKed as lost. It returns false if IsRangeLost reports no
++// range as lost.
++//
++// IsRangeLost counts the SACK blocks above a range. Blocks do not overlap or
++// touch, so a range that is not SACKed is lost exactly when it starts below
++// the block at which the count from the highest block down reaches the loss
++// threshold.
++func (s *SACKScoreboard) lostBelow() (seqnum.Value, bool) {
++	if s.Empty() {
++		return 0, false
++	}
++	nDupSACK := 0
++	nDupSACKBytes := seqnum.Size(0)
++	var below seqnum.Value
++	found := false
++	s.ranges.Descend(func(sacked header.SACKBlock) bool {
++		nDupSACKBytes += sacked.Start.Size(sacked.End)
++		nDupSACK++
++		if nDupSACK >= nDupAckThreshold || nDupSACKBytes > (nDupAckThreshold-1)*seqnum.Size(s.smss) {
++			below = sacked.Start
++			found = true
++			return false
++		}
++		return true
++	})
++	return below, found
++}
++
+ // Empty returns true if the SACK scoreboard has no entries, false otherwise.
+ func (s *SACKScoreboard) Empty() bool {
+ 	return s.ranges == nil || s.ranges.Len() == 0
+diff --git a/pkg/tcpip/transport/tcp/sack_scoreboard_test.go b/pkg/tcpip/transport/tcp/sack_scoreboard_test.go
+index cfdbad1..50292f0 100644
+--- a/pkg/tcpip/transport/tcp/sack_scoreboard_test.go
++++ b/pkg/tcpip/transport/tcp/sack_scoreboard_test.go
+@@ -15,10 +15,15 @@
+ package tcp
+ 
+ import (
++	"fmt"
++	"math/rand/v2"
+ 	"testing"
+ 
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
+ 	"gvisor.dev/gvisor/pkg/tcpip/header"
+ 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
+ )
+ 
+ // buildScoreboard creates a SACKScoreboard pre-populated with n disjoint SACK
+@@ -168,3 +173,81 @@ func BenchmarkSetPipeWorkload(b *testing.B) {
+ 		}
+ 	}
+ }
++
++func TestLostBelowMatchesIsRangeLost(t *testing.T) {
++	const smss = 1460
++	rng := rand.New(rand.NewPCG(1, 2))
++	for _, iss := range []seqnum.Value{0, 0xffff0000} {
++		for _, nBlocks := range []int{0, 1, 2, 3, 4, 10, maxSACKBlocks} {
++			for range 20 {
++				s := NewSACKScoreboard(smss, iss)
++				seq := iss
++				for range nBlocks {
++					seq = seq.Add(seqnum.Size(1 + rng.IntN(2*smss)))
++					size := seqnum.Size(1 + rng.IntN(2*smss))
++					s.Insert(header.SACKBlock{Start: seq, End: seq.Add(size)})
++					seq = seq.Add(size)
++				}
++				end := seq.Add(2 * smss)
++				below, anyLost := s.lostBelow()
++				for range 200 {
++					start := iss.Add(seqnum.Size(rng.IntN(int(iss.Size(end)))))
++					r := header.SACKBlock{Start: start, End: start.Add(seqnum.Size(1 + rng.IntN(smss)))}
++					if s.IsSACKED(r) {
++						continue
++					}
++					want := s.IsRangeLost(r)
++					got := anyLost && r.Start.LessThan(below)
++					if got != want {
++						t.Fatalf("scoreboard %s, range %v: lostBelow() = (%d, %t) says lost = %t, IsRangeLost says %t", s, r, below, anyLost, got, want)
++					}
++				}
++			}
++		}
++	}
++}
++
++// BenchmarkSetPipe measures SetPipe during SACK recovery, with nHoles lost
++// segments spread over the first half of the flight, the rest of the first
++// half SACKed, and the second half in flight.
++func BenchmarkSetPipe(b *testing.B) {
++	const (
++		smss      = 1460
++		flightMSS = 1000
++	)
++	for _, segMSS := range []int{1, 40} {
++		for _, nHoles := range []int{1, 10, maxSACKBlocks} {
++			b.Run(fmt.Sprintf("seg=%dMSS/holes=%d", segMSS, nHoles), func(b *testing.B) {
++				clock := faketime.NewManualClock()
++				var snd sender
++				snd.ep = &Endpoint{
++					stack:      stack.New(stack.Options{Clock: clock}),
++					scoreboard: NewSACKScoreboard(smss, 0),
++				}
++				snd.ep.SACKPermitted = true
++				snd.writeList.set = make(map[*segment]struct{})
++				snd.ep.mu.Lock()
++				defer snd.ep.mu.Unlock()
++				seq := seqnum.Value(0)
++				for range flightMSS / segMSS {
++					seg := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.MakeWithView(buffer.NewViewSize(segMSS*smss)), 0)
++					seg.sequenceNumber = seq
++					seg.flags = header.TCPFlagAck
++					snd.writeList.PushBack(seg)
++					b.Cleanup(seg.DecRef)
++					seq = seq.Add(seqnum.Size(segMSS * smss))
++				}
++				snd.SndNxt = seq
++				snd.FastRecovery.Active = true
++				step := flightMSS / 2 / nHoles
++				for i := range nHoles {
++					start := seqnum.Value((i*step + 1) * smss)
++					snd.ep.scoreboard.Insert(header.SACKBlock{Start: start, End: start.Add(seqnum.Size((step - 1) * smss))})
++				}
++				for b.Loop() {
++					snd.SetPipe()
++				}
++			})
++		}
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/snd.go b/pkg/tcpip/transport/tcp/snd.go
+index 5b9cb98..67ec904 100644
+--- a/pkg/tcpip/transport/tcp/snd.go
++++ b/pkg/tcpip/transport/tcp/snd.go
+@@ -1248,6 +1248,9 @@ func (s *sender) SetPipe() {
+ 	}
+ 	pipe := 0
+ 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
++	// The scoreboard does not change in this loop, so find once where lost
++	// ranges end instead of calling IsRangeLost for each range.
++	lostBelow, anyLost := s.ep.scoreboard.lostBelow()
+ 	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
+ 		// With GSO each segment can be much larger than SMSS. So check the segment
+ 		// in SMSS sized ranges.
+@@ -1277,7 +1280,7 @@ func (s *sender) SetPipe() {
+ 			// NOTE: here we mark the whole segment as lost. We do not try
+ 			// and test every byte in our write buffer as we maintain our
+ 			// pipe in terms of outstanding packets and not bytes.
+-			if !s.ep.scoreboard.IsRangeLost(sb) {
++			if !anyLost || !startSeq.LessThan(lostBelow) {
+ 				pipe++
+ 			}
+ 			// SetPipe():
+-- 
+2.50.1 (Apple Git-155)
+
